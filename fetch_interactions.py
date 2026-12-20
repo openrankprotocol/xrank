@@ -17,6 +17,7 @@ Rate limited to 1,000 requests per second to comply with API limits.
 """
 
 import http.client
+from urllib.parse import urlencode
 import json
 import os
 import threading
@@ -76,8 +77,21 @@ def load_config():
         return None
 
 
+def use_blipbird():
+    return os.getenv("XRANK_INTERACTIONS_PROVIDER") == "blipbird"
+
+
+class TimelineError(Exception):
+    """A failed page must not advance the batch checkpoint."""
+
+
 def get_api_key():
     """Get API key from environment with proper formatting"""
+    if use_blipbird():
+        key = os.getenv("BLIPBIRD_API_KEY", "").strip()
+        if not key:
+            raise TimelineError("Set BLIPBIRD_API_KEY to fetch interactions")
+        return key
     api_key = os.getenv("TWITTER_API_KEY")
 
     if not api_key:
@@ -98,6 +112,9 @@ def get_api_key():
 def make_request(endpoint, params=None, max_retries=3):
     """Make HTTP request to twitterapi.io with rate limiting and exponential backoff"""
     global request_count, start_time
+
+    host = "api.blipbird.com" if use_blipbird() else "api.twitterapi.io"
+    key = get_api_key()
 
     # Initialize start time on first request
     if start_time is None:
@@ -120,15 +137,15 @@ def make_request(endpoint, params=None, max_retries=3):
             )
 
         try:
-            conn = http.client.HTTPSConnection("api.twitterapi.io")
+            conn = http.client.HTTPSConnection(host, timeout=30)
 
             headers = {
-                "X-API-Key": get_api_key(),
+                "X-API-Key": key,
             }
 
             # Build URL with query parameters
             if params:
-                query_string = "&".join([f"{k}={v}" for k, v in params.items()])
+                query_string = urlencode(params)
                 full_endpoint = f"{endpoint}?{query_string}"
             else:
                 full_endpoint = endpoint
@@ -366,6 +383,7 @@ def get_user_tweets(username, user_id, days_back, max_tweets=1000):
     """Get user's tweets and replies using the /twitter/user/last_tweets endpoint"""
     content = []
     cursor = None
+    seen = set()
     page = 0
 
     print(f"  Fetching tweets for @{username} (ID: {user_id})...")
@@ -378,6 +396,14 @@ def get_user_tweets(username, user_id, days_back, max_tweets=1000):
             params["cursor"] = cursor
 
         response = make_request("/twitter/user/last_tweets", params)
+
+        if use_blipbird() and (
+            not isinstance(response, dict)
+            or response.get("status") != "success"
+            or not isinstance(response.get("data"), dict)
+            or not isinstance(response["data"].get("tweets"), list)
+        ):
+            raise TimelineError(f"Could not read page {page} for @{username}")
 
         if not response:
             print(f"    No response from API for @{username}")
@@ -421,6 +447,8 @@ def get_user_tweets(username, user_id, days_back, max_tweets=1000):
                     extracted = extract_post_data(tweet)
                     if extracted:
                         content.append(extracted)
+                        if len(content) >= max_tweets:
+                            return content
                         found_content = True
                 else:
                     # If we hit content outside date range, stop
@@ -439,6 +467,9 @@ def get_user_tweets(username, user_id, days_back, max_tweets=1000):
         # Check for next page
         if response.get("has_next_page"):
             cursor = response.get("next_cursor")
+            if not cursor or cursor in seen:
+                raise TimelineError(f"Invalid cursor for @{username}")
+            seen.add(cursor)
         else:
             cursor = None
 
@@ -680,6 +711,8 @@ def main():
                         if user_data:  # Only add if we got valid data
                             accumulated_interactions.append(user_data)
                             print(f"  ✓ Completed @{user.get('username', 'unknown')}")
+                    except TimelineError:
+                        raise
                     except Exception as e:
                         print(
                             f"  ✗ Error processing user @{user.get('username', 'unknown')}: {e}"
@@ -731,6 +764,8 @@ def main():
         print(f"\nBatch files saved in {raw_data_dir}:")
         print(f"- {seed_graph_name}_[first_user_id]_[last_user_id].json")
 
+    except TimelineError as exc:
+        raise SystemExit(str(exc)) from exc
     except Exception as e:
         print(f"Error: {str(e)}")
         import traceback
