@@ -77,6 +77,12 @@ Fetch posts, replies, retweets, and quotes from all users in the master list:
 python fetch_interactions.py
 ```
 
+The legacy TwitterAPI.io service is discontinued. For this step only, set
+`XRANK_INTERACTIONS_PROVIDER=blipbird` and `BLIPBIRD_API_KEY` before running the
+command. The fetcher can request up to ten pages per account including replies.
+Returned posts count towards billing before date and post limits are applied.
+A failed page stops the current unsaved batch. Resuming can fetch those pages again.
+
 This creates multiple files `raw/{seed_graph}_{start_id}_{end_id}.json` containing:
 - User posts and replies
 - Interaction data (mentions, retweets, quotes)
